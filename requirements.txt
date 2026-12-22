@@ -1,0 +1,8 @@
+# Required for transcribe_optimized.py (default sherpa-onnx engine)
+sherpa-onnx>=2.0.4
+numpy>=1.26
+
+# Optional: benchmark alternatives only (uncomment if needed)
+# faster-whisper>=1.2.1
+# openvino-genai>=2026.5
+# huggingface_hub

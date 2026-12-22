@@ -1,0 +1,29 @@
+# Downloaded models (too large for Git; see README.md for download commands)
+models/
+*.onnx
+*.bin
+*.tar.bz2
+
+# Sample / generated audio and video files
+data/
+*.mp4
+*.wav
+*.flac
+*.mp3
+*.m4a
+
+# Transcript outputs
+*.srt
+out.json
+out.txt
+
+# Python cache & virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# OS / editor clutter
+.DS_Store
+.vscode/
+.idea/
