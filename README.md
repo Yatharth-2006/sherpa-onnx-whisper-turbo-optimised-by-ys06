@@ -18,6 +18,7 @@ On a 4-vCPU Intel Xeon Haswell VM (no GPU), this achieves **3.0×–4.4× faster
 | `results.jsonl` | Raw results: baseline, `num_threads` sweep (`1–8`), `OMP_WAIT_POLICY`, and unpadded VAD v4/v5 tests. |
 | `results_compare.jsonl` | Raw results: `language`, `tail_paddings`, `enable_segment_timestamps`, and padded VAD v4 + pack runs. |
 | `results_engines.jsonl` | Raw results: `faster-whisper` vs. `openvino-genai` (greedy vs. beam search, timestamps on/off, VAD). |
+| `LICENSE` | MIT License (`Copyright (c) 2026 Yatharth-2006 (ys06)`). |
 | `requirements.txt` | Core Python dependencies (plus optional benchmark backends commented out). |
 | `.gitignore` | Excludes downloaded models (`models/`), media files (`data/`), generated outputs, and Python caches. |
 
@@ -142,3 +143,11 @@ python3 analyze_results.py results.jsonl
 python3 analyze_results.py results_compare.jsonl
 python3 analyze_results.py results_engines.jsonl
 ```
+
+---
+
+## License
+
+Licensed under the [MIT License](LICENSE) — © 2026 Yatharth-2006 (ys06).
+*(Downloaded models and third-party dependencies keep their own respective licenses.)*
+
