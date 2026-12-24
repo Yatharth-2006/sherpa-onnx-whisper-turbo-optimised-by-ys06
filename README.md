@@ -4,6 +4,17 @@ Fast, zero-disk-I/O speech-to-text pipeline for **Whisper Large v3 Turbo (INT8)*
 
 On a 4-vCPU Intel Xeon Haswell VM (no GPU), this achieves **3.0×–4.4× faster** end-to-end transcription than the single-thread `.wav` baseline while eliminating temporary disk files and lowering Word Error Rate (WER) to **0.59%** on long recordings.
 
+## TL;DR
+
+- **Speedup (4-core CPU, no GPU):** `177.47s → 40.11s` on 2-min mixed audio (**4.42× faster**, RTF `1.40 → 0.32`), `121.05s → 38.08s` on dense speech (**3.18×**), `50.17s → 16.65s` on 30s clips (**3.01×**).
+- **Accuracy:** **0.59% WER** on long recordings (down from `11.24%` with fixed 30s chunking).
+- **Zero disk I/O:** Streams 16 kHz mono `f32le` PCM straight from `ffmpeg` into memory (`0 B` temp files).
+- **Key surprise:** Naive Silero VAD (tiny clips) was **21% slower** than fixed 30s chunking—bin-packing padded speech back into `≤29s` batches fixed both speed and accuracy.
+
+```bash
+python3 transcribe_optimized.py input.mp4 --stats
+```
+
 ---
 
 ## Repository Files
