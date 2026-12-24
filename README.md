@@ -73,7 +73,7 @@ python3 transcribe_optimized.py input.mp4 --stats
 # Structured JSON with chunk timestamps, metrics, and loop warnings
 python3 transcribe_optimized.py input.mp4 --format json --output out.json --stats
 
-# SRT subtitles (add --no-pack for tighter per-utterance timestamps)
+# SRT subtitles (packing defaults OFF for per-utterance cues; pass --pack to override)
 python3 transcribe_optimized.py input.mp4 --format srt --output out.srt
 
 # Explicit paths or alternate language (use "" for auto-detect)
@@ -101,18 +101,18 @@ python3 transcribe_optimized.py input.mp4 --engine faster-whisper --stats
 | `--vad-pad` | `0.2` | Safety padding (s) kept before/after each island to prevent clipped consonants. |
 | `--merge-gap` | `0.35` | Merge nearby speech islands separated by `<= merge-gap` (s). |
 | `--pack-gap` | `0.3` | Silence inserted between packed speech islands inside one `<30s` chunk. |
-| `--no-pack` | off | Transcribe each VAD island separately (better SRT granularity, slower). |
+| `--pack` / `--no-pack` | auto | Default ON for `text`/`json`, OFF for `srt` (per-utterance subtitle cues). |
 | `--format` | `text` | Output format: `text`, `json`, or `srt`. |
-| `--stats` | off | Print latency, RTF, chunk counts, peak RSS, and disk temp bytes to `stderr`. |
+| `--stats` | off | Print latency, TTFT, RTF, chunk counts, peak RSS, and disk temp bytes to `stderr`. |
 
 ---
 
 ## How the Optimization Works
 
 1. **Affinity-safe multi-threading & EP detection:** Automatically checks for CUDA / CoreML support in the installed ONNX Runtime library and caps CPU threads to `os.sched_getaffinity(0)`.
-2. **Zero-disk-I/O audio streaming:** Pipes 16 kHz mono `f32le` PCM straight from `ffmpeg` `stdout` into a bounded sliding buffer in Python—no temporary `.wav` files written to disk.
-3. **Padded Silero VAD v4:** Strips dead silence (pure silence exits in ~0.3s with 0 Whisper calls) while preserving `±0.2s` margins around speech so word onsets aren't clipped.
-4. **Chronological `<30s` bin-packing:** Because Whisper's encoder always executes a fixed 30s pass per chunk, naive VAD splitting into 15 tiny clips is *slower* than fixed 30s chunking. Packing adjacent speech islands up to `29.0s` minimizes encoder passes while keeping original-timeline timestamps.
+2. **Zero-disk-I/O audio streaming & deadlock safety:** Pipes 16 kHz mono `f32le` PCM straight from `ffmpeg` `stdout` into a bounded sliding buffer while a daemon thread continuously drains `stderr` into a bounded `deque(maxlen=200)`—no temporary `.wav` files and no pipe-full hangs on corrupted inputs.
+3. **Incremental VAD → ASR streaming:** `iter_packed_chunks()` feeds speech spans from Silero VAD v4 directly into the recognizer as each chunk fills instead of buffering the full recording in memory, cutting time-to-first-text (`ttft_s`).
+4. **Padded Silero VAD v4 & `<30s` bin-packing:** Strips dead silence (pure silence exits in ~0.3s with 0 Whisper calls) with `±0.2s` margins around speech, then packs adjacent islands up to `29.0s` for `text`/`json` (defaults OFF for `srt` so cues match individual utterances).
 5. **Safe decoding defaults:** Uses `greedy_search` (the only decoding method supported for Whisper in `sherpa-onnx 2.0.4`), explicit `language`, `enable_segment_timestamps=False` (setting it `True` dropped the final sentence in 2.0.4), and flags repeated 4-grams indicating decoding loops.
 
 ---
@@ -147,6 +147,16 @@ python3 transcribe_optimized.py input.mp4 --engine faster-whisper --stats
 | `openvino-genai` INT8 (`num_beams=1`) | 33.62s / 1.152 | 99.28s / 1.429 / 2.37% | 100.06s / 0.788 / 1.78% | 2,071 MB |
 
 *†Built-in VAD dropped an entire speech segment on `long_mixed.mp4`. On `short_speech.mp4`, `faster-whisper` with timestamps enabled was ~2× slower (27.97–28.75s), and `beam_size=5` without timestamps was 17.98s with identical text.*
+
+### Worker Topology (`long_mixed_x2.mp4`, 253.98s)
+
+| Config (`sherpa-onnx` INT8) | Chunks | Load (s) | E2E (s) | RTF | Peak RSS (MB) | Words |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `1 worker × 4 threads` (`fixed30`) | 9 | 12.69 | 111.60 | 0.439 | 2,275.7 | 315* |
+| **`1 worker × 4 threads`** (`vad_pack`) | 6 | **4.73** | **88.20** | **0.347** | **2,279.0** | **338** |
+| `2 workers × 2 threads` (`vad_pack`) | 6 | 16.57 | 88.08 | 0.347 | 4,022.6 | 338 |
+
+*\*`fixed30` clipped 23 words at chunk boundaries. Two workers tied one worker in throughput while using +1.74 GB RAM (+76%) and ~3.5× longer load time, so single-worker 4-thread remains the default.*
 
 ### Reproduce Tables
 ```bash

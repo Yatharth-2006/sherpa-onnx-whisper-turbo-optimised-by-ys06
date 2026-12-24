@@ -21,8 +21,9 @@ import platform
 import shutil
 import subprocess
 import sys
+import threading
 import time
-from collections import Counter
+from collections import Counter, deque
 from dataclasses import dataclass
 from typing import Iterator, Optional
 
@@ -337,19 +338,39 @@ def stream_vad_spans(
         "-f", "f32le", "pipe:1",
     ]
 
-    t_start = time.perf_counter()
     read_bytes = VAD_WINDOW * BYTES_PER_SAMPLE * 16  # 16 windows (0.512s) per pipe read
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     assert proc.stdout is not None and proc.stderr is not None
 
+    # Continuously drain stderr into a bounded in-memory ring buffer so noisy or
+    # corrupted inputs can never fill the OS pipe and deadlock ffmpeg (zero disk I/O).
+    stderr_tail: deque[bytes] = deque(maxlen=200)
+
+    def _drain_stderr(pipe) -> None:
+        try:
+            for line in iter(pipe.readline, b""):
+                stderr_tail.append(line)
+        except Exception:
+            pass
+        finally:
+            try:
+                pipe.close()
+            except Exception:
+                pass
+
+    stderr_thread = threading.Thread(target=_drain_stderr, args=(proc.stderr,), daemon=True)
+    stderr_thread.start()
+
     pending_start: Optional[int] = None
     pending_end: Optional[int] = None
     total_samples = 0
+    raw_span_count = 0
+    pipe_read_time = 0.0
     vad_time = 0.0
     eof = False
 
     def flush_pending(final: bool = False) -> Iterator[SpeechSpan]:
-        nonlocal pending_start, pending_end
+        nonlocal pending_start, pending_end, raw_span_count
         if pending_start is None or pending_end is None:
             return
         # Wait until post-pad audio has been read from ffmpeg (unless EOF reached)
@@ -358,13 +379,14 @@ def stream_vad_spans(
         s_end = min(pending_end, total_samples)
         samples = buf.slice(pending_start, s_end)
         if len(samples) > 0:
+            raw_span_count += 1
             yield SpeechSpan(pending_start, s_end, samples)
         buf.release_before(max(0, s_end - pad_n))
         pending_start = None
         pending_end = None
 
     def handle_raw_span(raw_start: int, raw_end: int) -> Iterator[SpeechSpan]:
-        nonlocal pending_start, pending_end
+        nonlocal pending_start, pending_end, raw_span_count
         a = max(0, raw_start - pad_n)
         b = raw_end + pad_n
         if pending_start is None:
@@ -376,6 +398,7 @@ def stream_vad_spans(
             s_end = min(pending_end, total_samples)
             samples = buf.slice(pending_start, s_end)
             if len(samples) > 0:
+                raw_span_count += 1
                 yield SpeechSpan(pending_start, s_end, samples)
             buf.release_before(max(0, min(a, s_end) - pad_n))
             pending_start, pending_end = a, b
@@ -384,7 +407,9 @@ def stream_vad_spans(
     vad_carry = np.empty(0, dtype=np.float32)
     try:
         while not eof:
+            tr0 = time.perf_counter()
             raw = proc.stdout.read(read_bytes)
+            pipe_read_time += time.perf_counter() - tr0
             if not raw:
                 eof = True
                 break
@@ -400,6 +425,7 @@ def stream_vad_spans(
             tv0 = time.perf_counter()
             work = chunk if len(vad_carry) == 0 else np.concatenate([vad_carry, chunk])
             off = 0
+            spans_ready: list[tuple[int, int]] = []
             while off + VAD_WINDOW <= len(work):
                 vad.accept_waveform(work[off : off + VAD_WINDOW])
                 off += VAD_WINDOW
@@ -408,20 +434,25 @@ def stream_vad_spans(
                     rs = int(seg.start)
                     re_ = rs + len(seg.samples)
                     vad.pop()
-                    yield from handle_raw_span(rs, re_)
+                    spans_ready.append((rs, re_))
             vad_carry = work[off:].copy()
             vad_time += time.perf_counter() - tv0
+
+            for rs, re_ in spans_ready:
+                yield from handle_raw_span(rs, re_)
 
             # Avoid emitting pending until gap exceeds merge_n + pad_n
             if pending_end is not None and total_samples >= pending_end + merge_n + pad_n:
                 yield from flush_pending(final=False)
 
-        stderr_bytes = proc.stderr.read()
         rc = proc.wait()
+        stderr_thread.join(timeout=2.0)
         if rc != 0:
-            raise RuntimeError(f"ffmpeg failed (exit {rc}): {stderr_bytes.decode(errors='replace').strip()}")
+            err_msg = b"".join(stderr_tail).decode(errors="replace").strip()
+            raise RuntimeError(f"ffmpeg failed (exit {rc}): {err_msg}")
 
         tv0 = time.perf_counter()
+        spans_ready = []
         if len(vad_carry) > 0:
             vad.accept_waveform(
                 np.concatenate([vad_carry, np.zeros(VAD_WINDOW - len(vad_carry), dtype=np.float32)])
@@ -433,81 +464,86 @@ def stream_vad_spans(
             rs = int(seg.start)
             re_ = rs + len(seg.samples)
             vad.pop()
-            yield from handle_raw_span(rs, re_)
+            spans_ready.append((rs, re_))
         vad_time += time.perf_counter() - tv0
+
+        for rs, re_ in spans_ready:
+            yield from handle_raw_span(rs, re_)
 
         yield from flush_pending(final=True)
     finally:
+        try:
+            proc.stdout.close()
+        except Exception:
+            pass
         if proc.poll() is None:
             proc.kill()
             proc.wait()
+        stderr_thread.join(timeout=2.0)
         if timing is not None:
-            total_pipe = time.perf_counter() - t_start
             timing["audio_dur_s"] = total_samples / SAMPLE_RATE
+            timing["raw_vad_spans"] = raw_span_count
             timing["vad_s"] = vad_time
-            timing["ffmpeg_pipe_s"] = max(0.0, total_pipe - vad_time)
-            timing["stream_total_s"] = total_pipe
+            timing["ffmpeg_pipe_s"] = pipe_read_time
+            timing["stream_total_s"] = pipe_read_time + vad_time
 
 
-def pack_spans(
-    spans: list[SpeechSpan],
+def iter_packed_chunks(
+    spans: Iterator[SpeechSpan],
     max_chunk_sec: float = 29.0,
     gap_sec: float = 0.3,
     enable_packing: bool = True,
-) -> list[PackedChunk]:
-    """Chronologically pack speech spans into chunks strictly <30s for Whisper."""
-    if not spans:
-        return []
+) -> Iterator[PackedChunk]:
+    """Incrementally pack speech spans into chunks strictly <30s for Whisper.
+
+    Yields each chunk as soon as it fills so callers can decode immediately
+    with bounded memory instead of buffering the full recording in RAM.
+    """
     # Never allow >= 30.0s so sherpa-onnx Whisper never discards tail samples
     max_samples = int(min(max_chunk_sec, 29.5) * SAMPLE_RATE)
     if not enable_packing:
-        chunks: list[PackedChunk] = []
         for sp in spans:
             if len(sp.samples) <= max_samples:
-                chunks.append(PackedChunk(sp.start_s, sp.end_s, sp.samples))
+                yield PackedChunk(sp.start_s, sp.end_s, sp.samples)
             else:
                 for start in range(0, len(sp.samples), max_samples):
                     sub = sp.samples[start : start + max_samples]
-                    chunks.append(
-                        PackedChunk(
-                            (sp.start_sample + start) / SAMPLE_RATE,
-                            (sp.start_sample + start + len(sub)) / SAMPLE_RATE,
-                            sub,
-                        )
+                    yield PackedChunk(
+                        (sp.start_sample + start) / SAMPLE_RATE,
+                        (sp.start_sample + start + len(sub)) / SAMPLE_RATE,
+                        sub,
                     )
-        return chunks
+        return
 
     gap = np.zeros(int(gap_sec * SAMPLE_RATE), dtype=np.float32)
-    packed: list[PackedChunk] = []
     cur_audio: list[np.ndarray] = []
     cur_len = 0
     cur_start_s = 0.0
     cur_end_s = 0.0
 
-    def flush() -> None:
+    def _emit() -> PackedChunk:
         nonlocal cur_audio, cur_len
-        if cur_audio:
-            packed.append(PackedChunk(cur_start_s, cur_end_s, np.concatenate(cur_audio)))
-            cur_audio = []
-            cur_len = 0
+        chunk = PackedChunk(cur_start_s, cur_end_s, np.concatenate(cur_audio))
+        cur_audio = []
+        cur_len = 0
+        return chunk
 
     for sp in spans:
         if len(sp.samples) >= max_samples:
-            flush()
+            if cur_audio:
+                yield _emit()
             for start in range(0, len(sp.samples), max_samples):
                 sub = sp.samples[start : start + max_samples]
-                packed.append(
-                    PackedChunk(
-                        (sp.start_sample + start) / SAMPLE_RATE,
-                        (sp.start_sample + start + len(sub)) / SAMPLE_RATE,
-                        sub,
-                    )
+                yield PackedChunk(
+                    (sp.start_sample + start) / SAMPLE_RATE,
+                    (sp.start_sample + start + len(sub)) / SAMPLE_RATE,
+                    sub,
                 )
             continue
 
         add_len = len(sp.samples) + (len(gap) if cur_audio else 0)
         if cur_audio and cur_len + add_len > max_samples:
-            flush()
+            yield _emit()
         if not cur_audio:
             cur_start_s = sp.start_s
             cur_audio.append(sp.samples)
@@ -518,8 +554,25 @@ def pack_spans(
             cur_len += len(gap) + len(sp.samples)
         cur_end_s = sp.end_s
 
-    flush()
-    return packed
+    if cur_audio:
+        yield _emit()
+
+
+def pack_spans(
+    spans: list[SpeechSpan],
+    max_chunk_sec: float = 29.0,
+    gap_sec: float = 0.3,
+    enable_packing: bool = True,
+) -> list[PackedChunk]:
+    """Eager wrapper around iter_packed_chunks for callers that already hold a list."""
+    return list(
+        iter_packed_chunks(
+            iter(spans),
+            max_chunk_sec=max_chunk_sec,
+            gap_sec=gap_sec,
+            enable_packing=enable_packing,
+        )
+    )
 
 
 def transcribe_file(args: argparse.Namespace) -> dict:
@@ -529,6 +582,13 @@ def transcribe_file(args: argparse.Namespace) -> dict:
     engine = args.engine
     if engine == "auto":
         engine = "sherpa"
+
+    # Default packing OFF for SRT so subtitles match individual speech utterances
+    # instead of ~29s packed blocks spanning silences.
+    if args.pack is not None:
+        enable_packing = args.pack
+    else:
+        enable_packing = args.format != "srt"
 
     if provider != "cpu" and engine == "sherpa" and not _ort_supports_provider(provider):
         print(
@@ -564,40 +624,42 @@ def transcribe_file(args: argparse.Namespace) -> dict:
     model_load_s = time.perf_counter() - t_load0
 
     stream_stats: dict[str, float] = {}
-    spans = list(
-        stream_vad_spans(
-            input_path=args.input,
-            vad_model_path=args.vad_model,
-            threshold=args.vad_threshold,
-            min_silence_duration=args.vad_min_silence,
-            min_speech_duration=0.2,
-            max_speech_duration=min(args.max_chunk_sec - 1.0, 28.0),
-            pad_sec=args.vad_pad,
-            merge_gap_sec=args.merge_gap,
-            timing=stream_stats,
-        )
+    span_iter = stream_vad_spans(
+        input_path=args.input,
+        vad_model_path=args.vad_model,
+        threshold=args.vad_threshold,
+        min_silence_duration=args.vad_min_silence,
+        min_speech_duration=0.2,
+        max_speech_duration=min(args.max_chunk_sec - 1.0, 28.0),
+        pad_sec=args.vad_pad,
+        merge_gap_sec=args.merge_gap,
+        timing=stream_stats,
     )
-    chunks = pack_spans(
-        spans,
+    chunk_iter = iter_packed_chunks(
+        span_iter,
         max_chunk_sec=args.max_chunk_sec,
         gap_sec=args.pack_gap,
-        enable_packing=not args.no_pack,
+        enable_packing=enable_packing,
     )
-    speech_dur_s = sum(len(c.samples) for c in chunks) / SAMPLE_RATE
 
-    t_asr0 = time.perf_counter()
+    t_run0 = time.perf_counter()
+    asr_s = 0.0
+    ttft_s: Optional[float] = None
+    speech_dur_s = 0.0
+    packed_chunks = 0
     out_segments: list[TranscriptSegment] = []
-    if engine == "sherpa":
-        for idx, ch in enumerate(chunks, start=1):
+    lang = args.language if args.language else None
+
+    for ch in chunk_iter:
+        packed_chunks += 1
+        speech_dur_s += len(ch.samples) / SAMPLE_RATE
+        ta0 = time.perf_counter()
+        if engine == "sherpa":
             st = recognizer.create_stream()
             st.accept_waveform(SAMPLE_RATE, ch.samples)
             recognizer.decode_stream(st)
             txt = st.result.text.strip()
-            if txt:
-                out_segments.append(TranscriptSegment(idx, round(ch.start_s, 2), round(ch.end_s, 2), txt))
-    else:
-        lang = args.language if args.language else None
-        for idx, ch in enumerate(chunks, start=1):
+        else:
             segs, _ = recognizer.transcribe(
                 ch.samples,
                 language=lang,
@@ -607,13 +669,19 @@ def transcribe_file(args: argparse.Namespace) -> dict:
                 without_timestamps=True,
             )
             txt = " ".join(s.text.strip() for s in segs if s.text.strip())
-            if txt:
-                out_segments.append(TranscriptSegment(idx, round(ch.start_s, 2), round(ch.end_s, 2), txt))
-    asr_s = time.perf_counter() - t_asr0
+        asr_s += time.perf_counter() - ta0
 
+        if txt:
+            if ttft_s is None:
+                ttft_s = time.perf_counter() - t_run0
+            out_segments.append(
+                TranscriptSegment(len(out_segments) + 1, round(ch.start_s, 2), round(ch.end_s, 2), txt)
+            )
+
+    e2e_s = time.perf_counter() - t_run0
     full_text = " ".join(s.text for s in out_segments)
     audio_dur_s = stream_stats.get("audio_dur_s", 0.0)
-    e2e_s = stream_stats.get("stream_total_s", 0.0) + asr_s
+    raw_vad_spans = int(stream_stats.get("raw_vad_spans", 0))
     reps = detect_repetitions(full_text)
 
     return {
@@ -623,6 +691,7 @@ def transcribe_file(args: argparse.Namespace) -> dict:
         "num_threads": num_threads,
         "language": args.language or "auto",
         "task": args.task,
+        "packing": enable_packing,
         "hardware": {
             "os": hw.os_name,
             "arch": hw.arch,
@@ -634,12 +703,13 @@ def transcribe_file(args: argparse.Namespace) -> dict:
         "metrics": {
             "audio_dur_s": round(audio_dur_s, 2),
             "speech_dur_s": round(speech_dur_s, 2),
-            "raw_vad_spans": len(spans),
-            "packed_chunks": len(chunks),
+            "raw_vad_spans": raw_vad_spans,
+            "packed_chunks": packed_chunks,
             "model_load_s": round(model_load_s, 3),
             "ffmpeg_pipe_s": round(stream_stats.get("ffmpeg_pipe_s", 0.0), 3),
             "vad_s": round(stream_stats.get("vad_s", 0.0), 3),
             "asr_s": round(asr_s, 3),
+            "ttft_s": round(ttft_s, 3) if ttft_s is not None else None,
             "e2e_s": round(e2e_s, 3),
             "cold_total_s": round(model_load_s + e2e_s, 3),
             "rtf_asr": round(asr_s / audio_dur_s, 4) if audio_dur_s > 0 else 0.0,
@@ -688,7 +758,20 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--vad-pad", type=float, default=0.2)
     p.add_argument("--merge-gap", type=float, default=0.35)
     p.add_argument("--pack-gap", type=float, default=0.3)
-    p.add_argument("--no-pack", action="store_true", help="Disable bin-packing for per-utterance timestamps.")
+    pack_group = p.add_mutually_exclusive_group()
+    pack_group.add_argument(
+        "--pack",
+        dest="pack",
+        action="store_true",
+        default=None,
+        help="Force bin-packing even for --format srt.",
+    )
+    pack_group.add_argument(
+        "--no-pack",
+        dest="pack",
+        action="store_false",
+        help="Disable bin-packing (default automatically for --format srt).",
+    )
     p.add_argument("--format", choices=["text", "json", "srt"], default="text")
     p.add_argument("--output", help="Optional path to write transcript output.")
     p.add_argument("--stats", action="store_true", help="Print latency/RTF/memory summary to stderr.")
@@ -723,13 +806,14 @@ def main() -> int:
 
     if args.stats:
         m = result["metrics"]
+        ttft = f"{m['ttft_s']:.2f}s" if m["ttft_s"] is not None else "n/a"
         print(
             f"[stats] engine={result['engine']} provider={result['provider']} "
-            f"threads={result['num_threads']} lang={result['language']} "
+            f"threads={result['num_threads']} lang={result['language']} pack={result['packing']} "
             f"audio={m['audio_dur_s']:.2f}s speech={m['speech_dur_s']:.2f}s "
             f"spans={m['raw_vad_spans']}->chunks={m['packed_chunks']} "
             f"load={m['model_load_s']:.2f}s pipe={m['ffmpeg_pipe_s']:.3f}s vad={m['vad_s']:.3f}s "
-            f"asr={m['asr_s']:.2f}s e2e={m['e2e_s']:.2f}s "
+            f"asr={m['asr_s']:.2f}s ttft={ttft} e2e={m['e2e_s']:.2f}s "
             f"rtf_e2e={m['rtf_e2e']:.3f} peak_rss={m['peak_rss_mb']:.1f}MB disk=0B",
             file=sys.stderr,
         )
